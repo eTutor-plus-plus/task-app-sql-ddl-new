@@ -35,10 +35,9 @@ import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 
 /**
  * Service that evaluates submissions.
@@ -423,6 +422,21 @@ public class EvaluationService {
         }
     }
 
+    /**
+     * Evaluates the expected assertions of the task against the assertions of the submission.
+     *
+     * <p>Assertions are matched by behaviour, not by name: a submitted assertion fulfils an expected
+     * assertion if its {@code CHECK} condition produces the expected outcome for all fixture statements
+     * of the expected assertion. Each submitted assertion can fulfil at most one expected assertion; the
+     * assignment maximizes the number of fulfilled expected assertions. The feedback always uses the name
+     * of the expected assertion from the task.</p>
+     *
+     * @param expectedAssertions  The assertions defined in the task solution (with fixtures).
+     * @param preprocessingResult The preprocessed submission containing the submitted assertions.
+     * @param connection          The connection to the database the submission was executed on.
+     * @return The assertion results in the order of the expected assertions.
+     * @throws SQLException If setting or rolling back a savepoint fails.
+     */
     private AssertionEvaluationOutcome evaluateAssertions(
         List<SQLDDLAssertion> expectedAssertions,
         PreprocessingResult preprocessingResult,
@@ -432,28 +446,60 @@ public class EvaluationService {
             return new AssertionEvaluationOutcome(List.of());
         }
 
-        Map<String, ExtractedAssertion> submissionAssertions = new LinkedHashMap<>();
-        for (ExtractedAssertion assertion : preprocessingResult.assertions()) {
-            submissionAssertions.putIfAbsent(AssertionScriptPreprocessor.normalizeName(assertion.name()), assertion);
+        List<ExtractedAssertion> submissionAssertions = preprocessingResult.assertions();
+
+        // fulfils[i][j]: submitted assertion j behaves like expected assertion i
+        boolean[][] fulfils = new boolean[expectedAssertions.size()][submissionAssertions.size()];
+        for (int i = 0; i < expectedAssertions.size(); i++) {
+            for (int j = 0; j < submissionAssertions.size(); j++) {
+                fulfils[i][j] = evaluateAssertion(expectedAssertions.get(i), submissionAssertions.get(j), connection);
+            }
+        }
+
+        int[] matchedExpectedBySubmission = new int[submissionAssertions.size()];
+        Arrays.fill(matchedExpectedBySubmission, -1);
+        boolean[] passed = new boolean[expectedAssertions.size()];
+        for (int i = 0; i < expectedAssertions.size(); i++) {
+            passed[i] = assignSubmissionAssertion(i, fulfils, matchedExpectedBySubmission, new boolean[submissionAssertions.size()]);
         }
 
         List<AssertionResult> results = new ArrayList<>();
-        for (SQLDDLAssertion expectedAssertion : expectedAssertions) {
-            String name = expectedAssertion.getName() == null || expectedAssertion.getName().isBlank()
-                ? "<unnamed>"
-                : expectedAssertion.getName();
-            ExtractedAssertion submissionAssertion =
-                submissionAssertions.get(AssertionScriptPreprocessor.normalizeName(expectedAssertion.getName()));
+        for (int i = 0; i < expectedAssertions.size(); i++) {
+            String name = expectedAssertions.get(i).getName();
+            results.add(new AssertionResult(name == null || name.isBlank() ? "<unnamed>" : name, passed[i]));
+        }
+        return new AssertionEvaluationOutcome(results);
+    }
 
-            if (submissionAssertion == null) {
-                results.add(new AssertionResult(name, false));
+    /**
+     * Tries to assign a submitted assertion to the given expected assertion (augmenting path of a maximum
+     * bipartite matching). A submitted assertion already assigned to another expected assertion is
+     * re-assigned if that other expected assertion can be fulfilled by a different submitted assertion.
+     *
+     * @param expectedIndex                The index of the expected assertion.
+     * @param fulfils                      Which submitted assertions fulfil which expected assertions.
+     * @param matchedExpectedBySubmission  For each submitted assertion the index of the assigned expected assertion, or -1.
+     * @param visited                      Submitted assertions already visited in the current search.
+     * @return {@code true} if an assignment was found.
+     */
+    private static boolean assignSubmissionAssertion(
+        int expectedIndex,
+        boolean[][] fulfils,
+        int[] matchedExpectedBySubmission,
+        boolean[] visited
+    ) {
+        for (int j = 0; j < matchedExpectedBySubmission.length; j++) {
+            if (!fulfils[expectedIndex][j] || visited[j]) {
                 continue;
             }
-
-            results.add(new AssertionResult(name, evaluateAssertion(expectedAssertion, submissionAssertion, connection)));
+            visited[j] = true;
+            if (matchedExpectedBySubmission[j] < 0
+                || assignSubmissionAssertion(matchedExpectedBySubmission[j], fulfils, matchedExpectedBySubmission, visited)) {
+                matchedExpectedBySubmission[j] = expectedIndex;
+                return true;
+            }
         }
-
-        return new AssertionEvaluationOutcome(results);
+        return false;
     }
 
     private List<CheckConstraintResult> evaluateCheckConstraints(List<SQLDDLCheckConstraint> checkConstraints, Connection connection) throws SQLException {
@@ -537,12 +583,17 @@ public class EvaluationService {
         SQLDDLAssertion expectedAssertion,
         ExtractedAssertion submissionAssertion,
         Connection connection
-    ) {
-        if (!executeAssertionSuccessfulStatements(expectedAssertion, submissionAssertion.definitionSql(), connection)) {
-            return false;
+    ) throws SQLException {
+        // Each check runs isolated, so fixture data of one check does not influence the next one.
+        var savepoint = connection.setSavepoint();
+        try {
+            if (!executeAssertionSuccessfulStatements(expectedAssertion, submissionAssertion.definitionSql(), connection)) {
+                return false;
+            }
+            return executeAssertionUnsuccessfulStatements(expectedAssertion, submissionAssertion.definitionSql(), connection);
+        } finally {
+            connection.rollback(savepoint);
         }
-        return executeAssertionUnsuccessfulStatements(expectedAssertion, submissionAssertion.definitionSql(), connection);
-
     }
 
     private boolean executeAssertionSuccessfulStatements(
